@@ -1,6 +1,7 @@
 package com.example.slimvideo.utils
 
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -20,9 +21,9 @@ object VideoMetadataResolver {
 
     private fun isVirtualPath(path: String?): Boolean {
         if (path.isNullOrEmpty()) return true
-        return path.contains(".transforms", ignoreCase = true) || 
-               path.contains("synthetic", ignoreCase = true) || 
-               path.contains("/picker/", ignoreCase = true)
+        return path.contains(".transforms", ignoreCase = true) ||
+            path.contains("synthetic", ignoreCase = true) ||
+            path.contains("/picker/", ignoreCase = true)
     }
 
     private fun isVirtualName(name: String?): Boolean {
@@ -56,14 +57,17 @@ object VideoMetadataResolver {
             log("启动 MediaMetadataRetriever 提取元数据...")
             val retriever = MediaMetadataRetriever()
             retriever.setDataSource(context, uri)
-            
+
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
-            
+            val rawContainerDate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+            val rawLocation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION)
+            val rotationDegrees = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+
             retriever.release()
-            log("元数据解析完毕 - 时长: $durationMs ms, 宽: $width, 高: $height, 码率: $bitrate bps")
+            log("元数据解析完毕 - 时长: $durationMs ms, 宽: $width, 高: $height, 码率: $bitrate bps, 旋转: ${rotationDegrees}°")
 
             // 2.1 Advanced metadata extraction using MediaExtractor
             var fps = 0.0
@@ -110,7 +114,8 @@ object VideoMetadataResolver {
             } finally {
                 try {
                     extractor.release()
-                } catch (e: Exception) { /* ignore */ }
+                } catch (_: Exception) {
+                }
             }
 
             // Fallback FPS calculation
@@ -125,7 +130,8 @@ object VideoMetadataResolver {
                         fps = frameCount.toDouble() / (durationMs / 1000.0)
                     }
                     ret.release()
-                } catch (e: Exception) { /* ignore */ }
+                } catch (_: Exception) {
+                }
             }
             if (fps <= 0.0) fps = 30.0
             log("高级属性提取完毕 - 帧率: $fps fps, 编码: $codec, 位深: $bitDepth bit")
@@ -133,6 +139,7 @@ object VideoMetadataResolver {
             // 3. Try to resolve the real physical path and real filename
             var absolutePath: String? = null
             var realDisplayName: String? = null
+            var resolvedMediaId: Long? = null
 
             // Strategy 1 (Direct Query): DATA column query
             log("【Strategy 1】启动：尝试直接查询原始 URI 的 DATA 字段...")
@@ -208,25 +215,26 @@ object VideoMetadataResolver {
                         }
                     } else {
                         parsedId = try {
-                            android.content.ContentUris.parseId(uri)
-                        } catch (e: Exception) {
+                            ContentUris.parseId(uri)
+                        } catch (_: Exception) {
                             uri.lastPathSegment?.toLongOrNull()
                         }
                     }
 
+                    resolvedMediaId = parsedId
                     log("  -> 解析出的 MediaStore ID: $parsedId")
                     if (parsedId != null) {
-                        val targetUri = android.content.ContentUris.withAppendedId(
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI, 
+                        val targetUri = ContentUris.withAppendedId(
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                             parsedId
                         )
                         log("  -> 重组后的目标 MediaStore URI: $targetUri")
 
                         resolver.query(
-                            targetUri, 
-                            arrayOf(MediaStore.Video.Media.DATA, MediaStore.Video.Media.DISPLAY_NAME), 
-                            null, 
-                            null, 
+                            targetUri,
+                            arrayOf(MediaStore.Video.Media.DATA, MediaStore.Video.Media.DISPLAY_NAME),
+                            null,
+                            null,
                             null
                         )?.use { cursor ->
                             if (cursor.moveToFirst()) {
@@ -273,6 +281,7 @@ object VideoMetadataResolver {
                     val selection = "${MediaStore.Video.Media.SIZE} = ?"
                     val selectionArgs = arrayOf(size.toString())
                     val projection = arrayOf(
+                        MediaStore.Video.Media._ID,
                         MediaStore.Video.Media.DATA,
                         MediaStore.Video.Media.DISPLAY_NAME,
                         MediaStore.Video.Media.DURATION,
@@ -288,12 +297,14 @@ object VideoMetadataResolver {
                         selectionArgs,
                         null
                     )?.use { cursor ->
+                        var bestMatchId: Long? = null
                         var bestMatchPath: String? = null
                         var bestMatchName: String? = null
                         var matchScore = 0
                         var candidateCount = 0
 
                         while (cursor.moveToNext()) {
+                            val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID))
                             val p = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATA))
                             val name = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME))
                             val dur = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION))
@@ -322,6 +333,7 @@ object VideoMetadataResolver {
                             log("  [候选者 #$candidateCount] 指纹匹配得分: $score")
                             if (score > matchScore) {
                                 matchScore = score
+                                bestMatchId = id
                                 bestMatchPath = p
                                 bestMatchName = name
                             }
@@ -330,6 +342,7 @@ object VideoMetadataResolver {
                         log("  -> 检索完毕。共评估有效候选文件数: $candidateCount，最高得分: $matchScore")
                         if (matchScore >= 2 && !bestMatchPath.isNullOrEmpty()) {
                             absolutePath = bestMatchPath
+                            resolvedMediaId = bestMatchId
                             if (realDisplayName == null && !bestMatchName.isNullOrEmpty() && !bestMatchName.all { it.isDigit() }) {
                                 realDisplayName = bestMatchName
                             }
@@ -347,48 +360,58 @@ object VideoMetadataResolver {
                 displayName = realDisplayName!!
             }
 
-            var fileTimestamp = 0L
+            // 4. Resolve original timestamps (DATE_TAKEN -> MP4 METADATA_KEY_DATE -> lastModified)
+            val mediaDates = queryMediaStoreTimestamps(resolver, uri, absolutePath, resolvedMediaId)
+
+            var lastModifiedMs = 0L
             if (!absolutePath.isNullOrEmpty()) {
                 try {
                     val file = File(absolutePath!!)
                     if (file.exists()) {
-                        fileTimestamp = file.lastModified()
-                        log("文件日期提取 - 通过绝对路径提取成功: $fileTimestamp")
-                    }
-                } catch (e: Exception) {
-                    log("文件日期提取 - 绝对路径读取异常: ${e.message}")
-                }
-            }
-            
-            if (fileTimestamp <= 0L) {
-                try {
-                    val projection = arrayOf(MediaStore.Video.Media.DATE_MODIFIED)
-                    resolver.query(uri, projection, null, null, null)?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val dateIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
-                            if (dateIdx != -1) {
-                                fileTimestamp = cursor.getLong(dateIdx) * 1000L
-                                log("文件日期提取 - 通过 MediaStore DATE_MODIFIED 提取成功: $fileTimestamp")
-                            }
+                        val lm = file.lastModified()
+                        if (lm > 0L) {
+                            lastModifiedMs = lm
                         }
                     }
                 } catch (e: Exception) {
-                    log("文件日期提取 - MediaStore 读取异常: ${e.message}")
+                    log("文件修改时间读取异常: ${e.message}")
                 }
             }
-            
-            if (fileTimestamp <= 0L) {
-                fileTimestamp = System.currentTimeMillis()
-                log("文件日期提取 - 采用当前系统时间兜底: $fileTimestamp")
+            if (lastModifiedMs <= 0L && mediaDates.dateModifiedSec > 0L) {
+                lastModifiedMs = mediaDates.dateModifiedSec * 1000L
             }
-            
+            if (lastModifiedMs <= 0L) {
+                lastModifiedMs = System.currentTimeMillis()
+            }
+
+            val containerDateMs = Mp4MetadataPatcher.parseMp4MetadataDate(rawContainerDate)
+            val captureSource: String
+            val captureTimestampMs = when {
+                mediaDates.dateTakenMs > 0L -> {
+                    captureSource = "MediaStore DATE_TAKEN"
+                    mediaDates.dateTakenMs
+                }
+                containerDateMs != null && containerDateMs > 0L -> {
+                    captureSource = "MP4 容器 METADATA_KEY_DATE ($rawContainerDate)"
+                    containerDateMs
+                }
+                else -> {
+                    captureSource = "文件修改时间兜底"
+                    lastModifiedMs
+                }
+            }
+
+            val geoPoint = Mp4MetadataPatcher.parseIso6709Location(rawLocation)
             val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            val fileDate = sdf.format(Date(fileTimestamp))
+            val fileDate = sdf.format(Date(captureTimestampMs))
+            val minuteStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(captureTimestampMs))
 
             log("==== 诊断解析完毕 ====")
             log("决议路径 (Path): ${absolutePath ?: "【未能获取真实路径，回退 to 虚拟路径】"}")
             log("决议名称 (Name): $displayName")
-            log("决议日期 (Date): $fileDate")
+            log("拍摄时间 (CaptureTime): $minuteStr ($captureTimestampMs ms, 来源: $captureSource)")
+            log("文件修改时间 (LastModified): $lastModifiedMs ms")
+            log("地理定位 (Location): ${rawLocation ?: "无"} -> ${geoPoint?.let { Mp4MetadataPatcher.formatCoordinatesForDisplay(it.latitude, it.longitude) } ?: "无"}")
 
             VideoItem(
                 uri = uri,
@@ -402,12 +425,75 @@ object VideoMetadataResolver {
                 fps = fps,
                 codec = codec,
                 bitDepth = bitDepth,
-                fileDate = fileDate
+                fileDate = fileDate,
+                captureTimestampMs = captureTimestampMs,
+                lastModifiedMs = lastModifiedMs,
+                locationIso6709 = rawLocation?.takeIf { it.isNotBlank() },
+                latitude = geoPoint?.latitude,
+                longitude = geoPoint?.longitude,
+                rotationDegrees = rotationDegrees
             )
         } catch (e: Exception) {
             log("诊断解析捕获严重异常: ${e.message}")
             Log.e("VideoMetadataResolver", "Error resolving video metadata", e)
             null
         }
+    }
+
+    private data class MediaStoreTimestamps(
+        val dateTakenMs: Long = 0L,
+        val dateModifiedSec: Long = 0L
+    )
+
+    private fun queryMediaStoreTimestamps(
+        resolver: ContentResolver,
+        originalUri: Uri,
+        absolutePath: String?,
+        resolvedMediaId: Long?
+    ): MediaStoreTimestamps {
+        var dateTakenMs = 0L
+        var dateModifiedSec = 0L
+        val projection = arrayOf(
+            MediaStore.Video.Media.DATE_TAKEN,
+            MediaStore.Video.Media.DATE_MODIFIED
+        )
+
+        fun readCursor(targetUri: Uri, selection: String? = null, selectionArgs: Array<String>? = null) {
+            try {
+                resolver.query(targetUri, projection, selection, selectionArgs, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val takenIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
+                        if (takenIdx != -1 && !cursor.isNull(takenIdx) && dateTakenMs <= 0L) {
+                            val v = cursor.getLong(takenIdx)
+                            if (v > 0L) dateTakenMs = v
+                        }
+                        val modIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+                        if (modIdx != -1 && !cursor.isNull(modIdx) && dateModifiedSec <= 0L) {
+                            val v = cursor.getLong(modIdx)
+                            if (v > 0L) dateModifiedSec = v
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!absolutePath.isNullOrEmpty()) {
+            readCursor(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "${MediaStore.Video.Media.DATA} = ?",
+                arrayOf(absolutePath)
+            )
+        }
+        if ((dateTakenMs <= 0L || dateModifiedSec <= 0L) && resolvedMediaId != null) {
+            readCursor(
+                ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, resolvedMediaId)
+            )
+        }
+        if (dateTakenMs <= 0L || dateModifiedSec <= 0L) {
+            readCursor(originalUri)
+        }
+
+        return MediaStoreTimestamps(dateTakenMs = dateTakenMs, dateModifiedSec = dateModifiedSec)
     }
 }

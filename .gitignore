@@ -41,6 +41,8 @@ captures/
 *.jks
 *.keystore
 *.p12
+keystore/
+keystore.properties
 
 # OS generated files
 .DS_Store

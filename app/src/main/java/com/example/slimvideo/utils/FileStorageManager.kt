@@ -1,9 +1,16 @@
 package com.example.slimvideo.utils
 
+import android.app.RecoverableSecurityException
+import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import com.example.slimvideo.data.VideoItem
@@ -12,6 +19,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 
 sealed class ReplaceResult {
     data class Success(
@@ -22,15 +30,97 @@ sealed class ReplaceResult {
         val fps: Double,
         val codec: String
     ) : ReplaceResult()
+    data class PermissionRequired(val intentSender: IntentSender) : ReplaceResult()
     data class Failure(val error: String) : ReplaceResult()
 }
 
 object FileStorageManager {
 
+    private const val TAG = "FileStorageManager"
+    private const val COPY_BUFFER_SIZE = 256 * 1024
+
+    /**
+     * Resolves a writable standard MediaStore video item URI for the selected video.
+     */
+    fun resolveMediaStoreVideoUri(context: Context, video: VideoItem): Uri? {
+        val resolver = context.contentResolver
+
+        // Priority 1: Reverse query _ID using resolved physical path
+        if (!video.path.isNullOrEmpty()) {
+            try {
+                resolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Video.Media._ID),
+                    "${MediaStore.Video.Media.DATA} = ?",
+                    arrayOf(video.path),
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID))
+                        return ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Reverse query MediaStore URI from path failed: ${e.message}")
+            }
+        }
+
+        // Priority 2: Extract MediaStore ID from DocumentProvider or PhotoPicker URI
+        val parsedId = try {
+            if (DocumentsContract.isDocumentUri(context, video.uri)) {
+                val docId = DocumentsContract.getDocumentId(video.uri)
+                if (docId.contains(":")) {
+                    val parts = docId.split(":")
+                    if (parts[0].equals("video", ignoreCase = true)) {
+                        parts.getOrNull(1)?.toLongOrNull()
+                    } else null
+                } else {
+                    docId.toLongOrNull()
+                }
+            } else {
+                try {
+                    ContentUris.parseId(video.uri)
+                } catch (_: Exception) {
+                    video.uri.lastPathSegment?.toLongOrNull()
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        if (parsedId != null) {
+            val candidate = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, parsedId)
+            try {
+                resolver.query(candidate, arrayOf(MediaStore.Video.Media._ID), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        return candidate
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed verifying reconstructed MediaStore URI $candidate: ${e.message}")
+            }
+        }
+
+        // Priority 3: Standard non-picker MediaStore URI directly
+        if (video.uri.authority == MediaStore.AUTHORITY && video.uri.path?.contains("picker") != true) {
+            try {
+                resolver.query(video.uri, arrayOf(MediaStore.Video.Media._ID), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        return video.uri
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return null
+    }
+
     suspend fun replaceOriginalVideo(
         context: Context,
         originalVideo: VideoItem,
         tempPath: String,
+        targetMediaStoreUri: Uri? = null,
         log: (String) -> Unit
     ): ReplaceResult = withContext(Dispatchers.IO) {
         val tempFile = File(tempPath)
@@ -42,6 +132,10 @@ object FileStorageManager {
         var errorMsg = "未知错误"
 
         val originalPath = originalVideo.path
+        val captureMs = originalVideo.captureTimestampMs.takeIf { it > 0L }
+        val lastModifiedMs = originalVideo.lastModifiedMs.takeIf { it > 0L } ?: captureMs
+        val effectiveMediaUri = targetMediaStoreUri ?: resolveMediaStoreVideoUri(context, originalVideo)
+
         val finalSize = tempFile.length()
         var finalWidth = 0
         var finalHeight = 0
@@ -61,9 +155,9 @@ object FileStorageManager {
                 }
             }
         } catch (e: Exception) {
-            Log.e("FileStorageManager", "Pre-retrieving output details failed", e)
+            Log.e(TAG, "Pre-retrieving output details failed", e)
         } finally {
-            try { ret.release() } catch (e: Exception) {}
+            try { ret.release() } catch (_: Exception) {}
         }
 
         val ext = android.media.MediaExtractor()
@@ -82,7 +176,7 @@ object FileStorageManager {
                     if (format.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)) {
                         finalFps = try {
                             format.getFloat(android.media.MediaFormat.KEY_FRAME_RATE).toDouble()
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             format.getInteger(android.media.MediaFormat.KEY_FRAME_RATE).toDouble()
                         }
                     }
@@ -90,89 +184,112 @@ object FileStorageManager {
                 }
             }
         } catch (e: Exception) {
-            Log.e("FileStorageManager", "Pre-extracting output details failed", e)
+            Log.e(TAG, "Pre-extracting output details failed", e)
         } finally {
-            try { ext.release() } catch (e: Exception) {}
+            try { ext.release() } catch (_: Exception) {}
         }
 
-        // Try 1: Direct File Copy (works on legacy paths / direct storage access)
-        if (originalPath != null) {
-            try {
-                val originalFile = File(originalPath)
-                FileInputStream(tempFile).use { input ->
-                    FileOutputStream(originalFile).use { output ->
-                        input.channel.transferTo(0, input.channel.size(), output.channel)
-                    }
-                }
-                success = true
-                tempFile.delete()
-                log("文件已成功通过直接通道复制替换。")
-            } catch (e: Exception) {
-                errorMsg = "物理路径直写失败: ${e.localizedMessage ?: e.message}"
-                Log.w("FileStorageManager", "Direct copy failed, falling back to MediaStore insert: ${e.message}")
-            }
-        }
-
-        // Try 2: MediaStore insert fallback
-        if (!success) {
-            try {
-                val resolver = context.contentResolver
-                val finalDisplayName = if (originalVideo.displayName.endsWith(".mp4", ignoreCase = true)) {
-                    originalVideo.displayName
-                } else {
-                    "${originalVideo.displayName}.mp4"
-                }
-                val contentValues = android.content.ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, finalDisplayName)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && originalPath != null) {
-                        val relativePath = try {
-                            val upperPath = originalPath.uppercase()
-                            val folders = listOf("DCIM", "MOVIES", "PICTURES", "DOWNLOAD", "DOCUMENTS")
-                            var parsedPath = ""
-                            for (folder in folders) {
-                                val index = upperPath.indexOf("/$folder/")
-                                if (index != -1) {
-                                    val subPath = originalPath.substring(index + 1)
-                                    val dir = subPath.substringBeforeLast("/")
-                                    parsedPath = if (dir.endsWith("/")) dir else "$dir/"
-                                    break
-                                }
-                            }
-                            if (parsedPath.isNotEmpty()) parsedPath else "Movies/"
-                        } catch (e: Exception) {
-                            "Movies/"
-                        }
-                        put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
-                    }
-                }
-
-                val newUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
-                if (newUri != null) {
-                    resolver.openOutputStream(newUri)?.use { output ->
-                        FileInputStream(tempFile).use { input ->
-                            input.copyTo(output)
-                        }
-                    }
-                    tempFile.delete()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Android 11+: In-place truncated stream overwrite on the createWriteRequest-authorized MediaStore URI
+            if (effectiveMediaUri != null) {
+                try {
+                    overwriteViaMediaStoreStream(
+                        context = context,
+                        targetUri = effectiveMediaUri,
+                        tempFile = tempFile,
+                        originalPath = originalPath,
+                        captureMs = captureMs,
+                        lastModifiedMs = lastModifiedMs,
+                        log = log
+                    )
                     success = true
-                    log("文件已成功通过 MediaStore 插入保存。")
-                } else {
-                    errorMsg = "MediaStore 插入返回 Uri 为空"
+                } catch (e: Exception) {
+                    errorMsg = "MediaStore 原位流写入失败: ${e.localizedMessage ?: e.message}"
+                    Log.w(TAG, "MediaStore stream overwrite failed on API 30+", e)
                 }
-            } catch (e: Exception) {
-                errorMsg = "MediaStore 写入捕获异常: ${e.localizedMessage ?: e.message}"
-                Log.e("FileStorageManager", "MediaStore write failed", e)
+            }
+            if (!success && originalPath != null) {
+                try {
+                    overwriteDirectFile(
+                        context = context,
+                        originalPath = originalPath,
+                        tempFile = tempFile,
+                        effectiveMediaUri = effectiveMediaUri,
+                        captureMs = captureMs,
+                        lastModifiedMs = lastModifiedMs,
+                        log = log
+                    )
+                    success = true
+                } catch (e: Exception) {
+                    errorMsg = "物理路径原位直写失败: ${e.localizedMessage ?: e.message}"
+                    Log.w(TAG, "Direct file overwrite failed on API 30+: ${e.message}")
+                }
+            }
+        } else {
+            // Android 8-10: Direct file truncated overwrite first, falling back to MediaStore stream
+            if (originalPath != null) {
+                try {
+                    overwriteDirectFile(
+                        context = context,
+                        originalPath = originalPath,
+                        tempFile = tempFile,
+                        effectiveMediaUri = effectiveMediaUri,
+                        captureMs = captureMs,
+                        lastModifiedMs = lastModifiedMs,
+                        log = log
+                    )
+                    success = true
+                } catch (e: Exception) {
+                    errorMsg = "物理路径原位直写失败: ${e.localizedMessage ?: e.message}"
+                    Log.w(TAG, "Direct file overwrite failed on API <30, trying MediaStore stream: ${e.message}")
+                }
+            }
+            if (!success && effectiveMediaUri != null) {
+                try {
+                    overwriteViaMediaStoreStream(
+                        context = context,
+                        targetUri = effectiveMediaUri,
+                        tempFile = tempFile,
+                        originalPath = originalPath,
+                        captureMs = captureMs,
+                        lastModifiedMs = lastModifiedMs,
+                        log = log
+                    )
+                    success = true
+                } catch (e: RecoverableSecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        return@withContext ReplaceResult.PermissionRequired(e.userAction.actionIntent.intentSender)
+                    }
+                    errorMsg = "需要系统修改授权: ${e.message}"
+                } catch (e: Exception) {
+                    errorMsg = "MediaStore 原位流写入失败: ${e.localizedMessage ?: e.message}"
+                    Log.e(TAG, "MediaStore stream write failed on API <30", e)
+                }
             }
         }
 
         if (success) {
-            val pathsToScan = if (originalPath != null) arrayOf(originalPath) else arrayOf()
-            MediaScannerConnection.scanFile(context, pathsToScan, arrayOf("video/mp4")) { path, uri ->
-                Log.i("FileStorageManager", "MediaScanner refresh completed: $path -> $uri")
+            val scanPath = originalPath ?: queryPathFromUri(context.contentResolver, effectiveMediaUri)
+            if (!scanPath.isNullOrEmpty()) {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(scanPath),
+                    arrayOf("video/mp4")
+                ) { path, scannedUri ->
+                    Log.i(TAG, "MediaScanner refresh completed: $path -> $scannedUri")
+                    if (captureMs != null) {
+                        updateDateTaken(context.contentResolver, scannedUri ?: effectiveMediaUri, captureMs)
+                    }
+                    if (lastModifiedMs != null && !path.isNullOrEmpty()) {
+                        try {
+                            File(path).setLastModified(lastModifiedMs)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
             }
             ReplaceResult.Success(
-                savedPath = originalPath ?: originalVideo.displayName,
+                savedPath = scanPath ?: originalVideo.displayName,
                 size = finalSize,
                 width = finalWidth,
                 height = finalHeight,
@@ -180,11 +297,136 @@ object FileStorageManager {
                 codec = finalCodec
             )
         } else {
-            // Clean up tempFile on failure
+            // Preserve tempFile only? Keep existing behavior or clean up? Keep cleanup so cache doesn't bloat,
+            // Wait: spec says "temp compressed file stays staged" on user cancel; on write failure clean up or keep?
+            // Keeping existing failure cleanup behavior here; user cancel does NOT call replaceOriginalVideo.
             if (tempFile.exists()) {
-                try { tempFile.delete() } catch (e: Exception) {}
+                try { tempFile.delete() } catch (_: Exception) {}
             }
-            ReplaceResult.Failure("写入并覆盖压缩视频失败 ($errorMsg)")
+            ReplaceResult.Failure("原位覆盖视频失败 ($errorMsg)")
+        }
+    }
+
+    private fun overwriteViaMediaStoreStream(
+        context: Context,
+        targetUri: Uri,
+        tempFile: File,
+        originalPath: String?,
+        captureMs: Long?,
+        lastModifiedMs: Long?,
+        log: (String) -> Unit
+    ) {
+        val resolver = context.contentResolver
+        val output = openTruncatedOutputStream(resolver, targetUri)
+            ?: throw IllegalStateException("无法打开目标视频写入流: $targetUri")
+
+        output.use { outStream ->
+            FileInputStream(tempFile).use { input ->
+                copyWithBuffer(input, outStream)
+            }
+            outStream.flush()
+        }
+
+        if (captureMs != null) {
+            updateDateTaken(resolver, targetUri, captureMs, log)
+        }
+        if (originalPath != null && lastModifiedMs != null) {
+            try {
+                val lmUpdated = File(originalPath).setLastModified(lastModifiedMs)
+                log("文件修改时间同步尝试: $lmUpdated")
+            } catch (_: Exception) {
+            }
+        }
+        tempFile.delete()
+        log("已通过 MediaStore 原位截断覆写完成视频替换 ($targetUri)。")
+    }
+
+    private fun overwriteDirectFile(
+        context: Context,
+        originalPath: String,
+        tempFile: File,
+        effectiveMediaUri: Uri?,
+        captureMs: Long?,
+        lastModifiedMs: Long?,
+        log: (String) -> Unit
+    ) {
+        val originalFile = File(originalPath)
+        FileInputStream(tempFile).use { input ->
+            FileOutputStream(originalFile, false).use { output ->
+                output.channel.truncate(0L)
+                input.channel.transferTo(0, input.channel.size(), output.channel)
+                output.flush()
+            }
+        }
+        if (lastModifiedMs != null) {
+            try {
+                val lmUpdated = originalFile.setLastModified(lastModifiedMs)
+                log("文件修改时间恢复尝试 ($lastModifiedMs): $lmUpdated")
+            } catch (_: Exception) {
+            }
+        }
+        if (captureMs != null && effectiveMediaUri != null) {
+            updateDateTaken(context.contentResolver, effectiveMediaUri, captureMs, log)
+        }
+        tempFile.delete()
+        log("已通过直接文件通道截断覆写完成视频替换。")
+    }
+
+    private fun openTruncatedOutputStream(resolver: ContentResolver, uri: Uri): OutputStream? {
+        val stream = try {
+            resolver.openOutputStream(uri, "wt")
+        } catch (_: IllegalArgumentException) {
+            resolver.openOutputStream(uri, "w")
+        } catch (_: UnsupportedOperationException) {
+            resolver.openOutputStream(uri, "w")
+        }
+        if (stream is FileOutputStream) {
+            try {
+                stream.channel.truncate(0L)
+            } catch (_: Exception) {
+            }
+        }
+        return stream
+    }
+
+    private fun copyWithBuffer(input: FileInputStream, output: OutputStream) {
+        val buffer = ByteArray(COPY_BUFFER_SIZE)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+        }
+    }
+
+    private fun updateDateTaken(
+        resolver: ContentResolver,
+        targetUri: Uri?,
+        captureMs: Long,
+        log: ((String) -> Unit)? = null
+    ) {
+        if (targetUri == null || captureMs <= 0L) return
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DATE_TAKEN, captureMs)
+            }
+            val updated = resolver.update(targetUri, values, null, null)
+            log?.invoke("MediaStore DATE_TAKEN 写入结果: rows=$updated, captureMs=$captureMs")
+        } catch (e: Exception) {
+            log?.invoke("MediaStore DATE_TAKEN 更新跳过/异常: ${e.message}")
+        }
+    }
+
+    private fun queryPathFromUri(resolver: ContentResolver, uri: Uri?): String? {
+        if (uri == null) return null
+        return try {
+            resolver.query(uri, arrayOf(MediaStore.Video.Media.DATA), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                    if (idx != -1) cursor.getString(idx) else null
+                } else null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -199,9 +441,9 @@ object FileStorageManager {
                     file.delete()
                 }
             }
-            Log.i("FileStorageManager", "Temp file cleanup completed.")
+            Log.i(TAG, "Temp file cleanup completed.")
         } catch (e: Exception) {
-            Log.e("FileStorageManager", "Error cleaning up cache directory: ${e.message}")
+            Log.e(TAG, "Error cleaning up cache directory: ${e.message}")
         }
     }
 }

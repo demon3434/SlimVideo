@@ -1,16 +1,11 @@
 package com.example.slimvideo.viewmodel
 
-import android.app.PendingIntent
-import android.content.ContentResolver
+import android.app.Application
 import android.content.Context
 import android.content.IntentSender
-import android.media.MediaMetadataRetriever
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.provider.OpenableColumns
-import android.app.Application
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,9 +13,11 @@ import androidx.work.Data
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.example.slimvideo.data.AppTheme
 import com.example.slimvideo.data.CompressionPreset
 import com.example.slimvideo.data.VideoItem
-import com.example.slimvideo.data.AppTheme
+import com.example.slimvideo.utils.FileStorageManager
+import com.example.slimvideo.utils.ReplaceResult
 import com.example.slimvideo.worker.VideoCompressionWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,8 +26,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.util.UUID
 
 sealed class CompressionState {
@@ -79,9 +74,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val compressedVideoSize: StateFlow<Long> = _compressedVideoSize.asStateFlow()
 
     private var lastLoggedStep = ""
-    private var lastLoggedProgressMilestone = -1
     private var currentWorkId: UUID? = null
     private var tempOutputPath: String? = null
+    private var pendingTargetMediaUri: Uri? = null
 
     private val _currentTheme = MutableStateFlow(AppTheme.TECH_BLUE)
     val currentTheme: StateFlow<AppTheme> = _currentTheme.asStateFlow()
@@ -120,6 +115,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val name = sharedPreferences.getString("active_video_name", null)
             val tempPath = sharedPreferences.getString("active_temp_output_path", null)
             if (uriStr != null && name != null) {
+                val hasCoords = sharedPreferences.getBoolean("active_video_has_coords", false)
+                val restoredLat = if (hasCoords) sharedPreferences.getString("active_video_lat", null)?.toDoubleOrNull() else null
+                val restoredLon = if (hasCoords) sharedPreferences.getString("active_video_lon", null)?.toDoubleOrNull() else null
+
                 val videoItem = VideoItem(
                     uri = Uri.parse(uriStr),
                     displayName = name,
@@ -132,11 +131,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fps = sharedPreferences.getFloat("active_video_fps", 30.0f).toDouble(),
                     codec = sharedPreferences.getString("active_video_codec", "H.264") ?: "H.264",
                     bitDepth = sharedPreferences.getInt("active_video_bitdepth", 8),
-                    fileDate = sharedPreferences.getString("active_video_filedate", "") ?: ""
+                    fileDate = sharedPreferences.getString("active_video_filedate", "") ?: "",
+                    captureTimestampMs = sharedPreferences.getLong("active_video_capture_ts", 0L),
+                    lastModifiedMs = sharedPreferences.getLong("active_video_last_modified_ts", 0L),
+                    locationIso6709 = sharedPreferences.getString("active_video_location_iso", null),
+                    latitude = restoredLat,
+                    longitude = restoredLon,
+                    rotationDegrees = sharedPreferences.getInt("active_video_rotation", 0)
                 )
                 _selectedVideo.value = videoItem
                 tempOutputPath = tempPath
-                
+
                 if (tempPath != null) {
                     val file = File(tempPath)
                     if (file.exists()) {
@@ -151,17 +156,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val savedWorkIdStr = sharedPreferences.getString("active_work_id", null)
         if (savedWorkIdStr != null) {
             try {
-                val workId = java.util.UUID.fromString(savedWorkIdStr)
+                val workId = UUID.fromString(savedWorkIdStr)
                 currentWorkId = workId
                 observeWorkById(workId)
-            } catch (e: Exception) {
-                // ignore
+            } catch (_: Exception) {
             }
         }
 
         // Clean up historical cache files in background
         viewModelScope.launch(Dispatchers.IO) {
-            com.example.slimvideo.utils.FileStorageManager.cleanTempFiles(application)
+            FileStorageManager.cleanTempFiles(application)
             calculateTempFilesSize()
         }
     }
@@ -192,7 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         size += file.length()
                     }
                 }
-            } catch (e: java.lang.Exception) {
+            } catch (e: Exception) {
                 Log.e("MainViewModel", "Error calculating cache size", e)
             }
             withContext(Dispatchers.Main) {
@@ -205,8 +209,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val context = getApplication<Application>()
-                com.example.slimvideo.utils.FileStorageManager.cleanTempFiles(context)
-            } catch (e: java.lang.Exception) {
+                FileStorageManager.cleanTempFiles(context)
+            } catch (e: Exception) {
                 Log.e("MainViewModel", "Error clearing cache", e)
             }
             calculateTempFilesSize()
@@ -249,14 +253,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             clearDebugLogs()
             logDebug("==== 启动视频路径诊断 ====")
-            logDebug("手机品牌 (Manufacturer): ${android.os.Build.MANUFACTURER}")
-            logDebug("手机型号 (Model): ${android.os.Build.MODEL}")
-            logDebug("系统 API 级别 (SDK_INT): ${android.os.Build.VERSION.SDK_INT}")
-            
+            logDebug("手机品牌 (Manufacturer): ${Build.MANUFACTURER}")
+            logDebug("手机型号 (Model): ${Build.MODEL}")
+            logDebug("系统 API 级别 (SDK_INT): ${Build.VERSION.SDK_INT}")
+
             // Check storage permissions
             val readVideo = androidx.core.content.ContextCompat.checkSelfPermission(
-                context, 
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                context,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     android.Manifest.permission.READ_MEDIA_VIDEO
                 } else {
                     android.Manifest.permission.READ_EXTERNAL_STORAGE
@@ -327,8 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _compressionState.value = CompressionState.Compressing
 
         lastLoggedStep = ""
-        // val originalSizeMb = video.size.toDouble() / (1024 * 1024) // 旧二进制标准
-        val originalSizeMb = video.size.toDouble() / (1000 * 1000) // 改用十进制标准 (SI)
+        val originalSizeMb = video.size.toDouble() / (1000 * 1000) // 十进制标准 (SI)
         val sizeStr = String.format(java.util.Locale.US, "%.2f", originalSizeMb)
         logDebug("=== 启动硬件加速转码任务 ===")
         logDebug("输入视频: ${video.displayName} (${video.width}x${video.height}, ${video.fps} fps, $sizeStr MB)")
@@ -340,6 +343,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .putString(VideoCompressionWorker.KEY_PRESET_ID, preset.id)
             .putBoolean(VideoCompressionWorker.KEY_USE_H265, _useH265.value)
             .putBoolean(VideoCompressionWorker.KEY_KEEP_ORIGINAL_FPS, _keepOriginalFps.value)
+            .putLong(VideoCompressionWorker.KEY_CAPTURE_TIMESTAMP_MS, video.captureTimestampMs)
+            .putString(VideoCompressionWorker.KEY_LOCATION_ISO6709, video.locationIso6709)
             .build()
 
         val compressionWork = OneTimeWorkRequestBuilder<VideoCompressionWorker>()
@@ -347,7 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .build()
 
         currentWorkId = compressionWork.id
-        
+
         // Save state immediately to handle app kills during transcode
         saveActiveTaskState(video, null)
         sharedPreferences.edit().putString("active_work_id", compressionWork.id.toString()).apply()
@@ -385,12 +390,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val file = File(path)
                                 if (file.exists()) {
                                     _compressedVideoSize.value = file.length()
-                                    // val compSizeMb = file.length().toDouble() / (1024 * 1024) // 旧二进制标准
-                                    val compSizeMb = file.length().toDouble() / (1000 * 1000) // 改用十进制标准 (SI)
+                                    val compSizeMb = file.length().toDouble() / (1000 * 1000)
                                     val compSizeStr = String.format(java.util.Locale.US, "%.2f", compSizeMb)
                                     logDebug("输出文件路径: $path ($compSizeStr MB)")
                                 }
-                                
+
                                 // Update saved state with tempOutputPath
                                 _selectedVideo.value?.let { video ->
                                     saveActiveTaskState(video, path)
@@ -400,7 +404,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     _compressionState.value = CompressionState.AwaitingOverwriteConfirmation
                                 } else {
                                     _compressionState.value = CompressionState.Replacing
-                                    requestDeleteOriginal(getApplication())
+                                    requestOverwritePermission(getApplication())
                                 }
                             } else {
                                 logDebug("警告: 转码完成但输出路径为空")
@@ -423,107 +427,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Request Scoped Storage deletion permission for original video file.
+     * Request Scoped Storage in-place write authorization (Android 11+) or proceed directly on Android 8-10.
      */
-    private fun requestDeleteOriginal(context: Context) {
+    private fun requestOverwritePermission(context: Context) {
         val video = _selectedVideo.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                // Reconstruct picker URI to standard MediaStore URI
-                var targetUri = video.uri
-                
-                // Priority 1: If we have a resolved physical path, reverse query its ID in MediaStore
-                if (video.path != null) {
-                    try {
-                        context.contentResolver.query(
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                            arrayOf(MediaStore.Video.Media._ID),
-                            "${MediaStore.Video.Media.DATA} = ?",
-                            arrayOf(video.path),
-                            null
-                        )?.use { cursor ->
-                            if (cursor.moveToFirst()) {
-                                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID))
-                                targetUri = android.content.ContentUris.withAppendedId(
-                                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                                    id
-                                )
-                                Log.i("MainViewModel", "Reverse resolved targetUri from path successfully: $targetUri")
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w("MainViewModel", "Reverse query targetUri from path failed: ${e.message}")
-                    }
-                }
-
-                // Priority 2: Fallback to picker ID mapping if targetUri is still the original and is picker URI
-                if (targetUri == video.uri && (video.uri.authority?.contains("photopicker") == true || video.uri.path?.contains("picker") == true)) {
-                    try {
-                        val id = android.content.ContentUris.parseId(video.uri)
-                        targetUri = android.content.ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                    } catch (e: Exception) {
-                        val lastSegment = video.uri.lastPathSegment
-                        val id = lastSegment?.toLongOrNull()
-                        if (id != null) {
-                            targetUri = android.content.ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                        }
-                    }
-                }
+                val targetUri = FileStorageManager.resolveMediaStoreVideoUri(context, video)
+                pendingTargetMediaUri = targetUri
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    // Android 11+ delete request API
-                    val uris = listOf(targetUri)
-                    val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
-                    _compressionState.value = CompressionState.AwaitingUserPermission(pendingIntent.intentSender)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    // Android 10 delete request API
-                    val uris = listOf(targetUri)
-                    val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
-                    _compressionState.value = CompressionState.AwaitingUserPermission(pendingIntent.intentSender)
-                } else {
-                    // Legacy Android version direct file deletion
-                    val file = video.path?.let { File(it) }
-                    if (file != null && file.exists()) {
-                        val deleted = file.delete()
-                        if (deleted) {
-                            onDeleteConfirmed(context)
-                        } else {
-                            _compressionState.value = CompressionState.Failed("无法删除原高清视频文件。")
+                    if (targetUri == null) {
+                        withContext(Dispatchers.Main) {
+                            _compressionState.value = CompressionState.Failed("未能定位系统相册中的原视频记录，无法发起原位修改授权，原片已安全保留。")
                         }
-                    } else {
-                        onDeleteConfirmed(context)
+                        return@launch
                     }
+                    val pendingIntent = MediaStore.createWriteRequest(context.contentResolver, listOf(targetUri))
+                    withContext(Dispatchers.Main) {
+                        _compressionState.value = CompressionState.AwaitingUserPermission(pendingIntent.intentSender)
+                    }
+                } else {
+                    performOverwrite(context)
                 }
             } catch (e: Exception) {
-                Log.e("MainViewModel", "Error creating delete request", e)
-                _compressionState.value = CompressionState.Failed("申请删除权限失败: ${e.message}")
+                Log.e("MainViewModel", "Error creating write request", e)
+                withContext(Dispatchers.Main) {
+                    _compressionState.value = CompressionState.Failed("申请原位修改权限失败: ${e.message}")
+                }
             }
         }
     }
 
-    fun onDeleteCancelled() {
-        _compressionState.value = CompressionState.Failed("用户拒绝了原视频删除申请，原片已安全保留，压缩文件已暂存。")
+    fun onOverwritePermissionCancelled() {
+        _compressionState.value = CompressionState.Failed("用户取消了原位修改授权，原片未受影响，压缩文件已暂存。")
     }
 
     fun confirmOverwrite(context: Context) {
-        requestDeleteOriginal(context)
+        requestOverwritePermission(context)
     }
 
     /**
-     * Invoked after the user successfully confirms video deletion inside system dialog.
+     * Invoked after the user grants in-place write authorization inside the system dialog.
      */
-    fun onDeleteConfirmed(context: Context) {
+    fun onOverwritePermissionGranted(context: Context) {
+        performOverwrite(context)
+    }
+
+    private fun performOverwrite(context: Context) {
         val video = _selectedVideo.value ?: return
         val tempPath = tempOutputPath ?: return
 
-        _compressionState.value = CompressionState.Replacing
+        viewModelScope.launch(Dispatchers.Main) {
+            _compressionState.value = CompressionState.Replacing
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
-            val result = com.example.slimvideo.utils.FileStorageManager.replaceOriginalVideo(context, video, tempPath) { logDebug(it) }
-            
+            val result = FileStorageManager.replaceOriginalVideo(
+                context = context,
+                originalVideo = video,
+                tempPath = tempPath,
+                targetMediaStoreUri = pendingTargetMediaUri
+            ) { logDebug(it) }
+
             withContext(Dispatchers.Main) {
                 when (result) {
-                    is com.example.slimvideo.utils.ReplaceResult.Success -> {
+                    is ReplaceResult.Success -> {
+                        pendingTargetMediaUri = null
                         _compressionState.value = CompressionState.Completed(
                             savedPath = result.savedPath,
                             originalSize = video.size,
@@ -535,7 +505,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         clearActiveTaskState()
                     }
-                    is com.example.slimvideo.utils.ReplaceResult.Failure -> {
+                    is ReplaceResult.PermissionRequired -> {
+                        _compressionState.value = CompressionState.AwaitingUserPermission(result.intentSender)
+                    }
+                    is ReplaceResult.Failure -> {
+                        pendingTargetMediaUri = null
                         _compressionState.value = CompressionState.Failed(result.error)
                     }
                 }
@@ -558,6 +532,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             editor.putString("active_video_codec", video.codec)
             editor.putInt("active_video_bitdepth", video.bitDepth)
             editor.putString("active_video_filedate", video.fileDate)
+            editor.putLong("active_video_capture_ts", video.captureTimestampMs)
+            editor.putLong("active_video_last_modified_ts", video.lastModifiedMs)
+            editor.putString("active_video_location_iso", video.locationIso6709)
+            val hasCoords = video.latitude != null && video.longitude != null
+            editor.putBoolean("active_video_has_coords", hasCoords)
+            if (hasCoords) {
+                editor.putString("active_video_lat", video.latitude.toString())
+                editor.putString("active_video_lon", video.longitude.toString())
+            } else {
+                editor.remove("active_video_lat")
+                editor.remove("active_video_lon")
+            }
+            editor.putInt("active_video_rotation", video.rotationDegrees)
             editor.putString("active_temp_output_path", tempPath)
             editor.putBoolean("active_task_exists", true)
         } else {
@@ -571,6 +558,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             editor.remove("active_video_path")
             editor.remove("active_video_fps")
             editor.remove("active_video_codec")
+            editor.remove("active_video_bitdepth")
+            editor.remove("active_video_filedate")
+            editor.remove("active_video_capture_ts")
+            editor.remove("active_video_last_modified_ts")
+            editor.remove("active_video_location_iso")
+            editor.remove("active_video_has_coords")
+            editor.remove("active_video_lat")
+            editor.remove("active_video_lon")
+            editor.remove("active_video_rotation")
             editor.remove("active_temp_output_path")
             editor.putBoolean("active_task_exists", false)
         }
@@ -605,6 +601,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedPreset.value = null
         _useH265.value = true
         _compressionProgress.value = 0
+        pendingTargetMediaUri = null
         tempOutputPath?.let { path ->
             viewModelScope.launch(Dispatchers.IO) {
                 try {

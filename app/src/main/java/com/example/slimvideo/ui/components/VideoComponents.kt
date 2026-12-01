@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -26,7 +28,10 @@ import androidx.compose.ui.unit.sp
 import com.example.slimvideo.data.AppTheme
 import com.example.slimvideo.data.CompressionPreset
 import com.example.slimvideo.data.VideoItem
+import com.example.slimvideo.utils.Mp4MetadataPatcher
 import com.example.slimvideo.viewmodel.CompressionState
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -130,6 +135,7 @@ fun ImportBox(onClick: () -> Unit, isAnalyzing: Boolean, theme: AppTheme) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VideoMetadataCard(video: VideoItem, theme: AppTheme, onSelectAnother: () -> Unit) {
     val durationSec = video.durationMs / 1000
@@ -141,6 +147,22 @@ fun VideoMetadataCard(video: VideoItem, theme: AppTheme, onSelectAnother: () -> 
 
     val fpsText = if (video.fps % 1 == 0.0) "${video.fps.toInt()} fps" else String.format(Locale.getDefault(), "%.2f fps", video.fps)
     val bitDepthText = "${video.bitDepth} bit"
+
+    val displayTimestampMs = when {
+        video.captureTimestampMs > 0L -> video.captureTimestampMs
+        video.lastModifiedMs > 0L -> video.lastModifiedMs
+        else -> 0L
+    }
+    val minuteTimeText = if (displayTimestampMs > 0L) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(displayTimestampMs))
+    } else {
+        video.fileDate
+    }
+    val coordText = if (video.latitude != null && video.longitude != null) {
+        Mp4MetadataPatcher.formatCoordinatesForDisplay(video.latitude, video.longitude)
+    } else {
+        null
+    }
 
     Column(
         modifier = Modifier
@@ -191,6 +213,33 @@ fun VideoMetadataCard(video: VideoItem, theme: AppTheme, onSelectAnother: () -> 
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
         )
 
+        FlowRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "🕒 $minuteTimeText",
+                fontSize = 11.sp,
+                color = theme.secondary,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
+            if (coordText != null) {
+                Text(
+                    text = "📍 $coordText",
+                    fontSize = 11.sp,
+                    color = theme.primary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
 
         // 第一行：体积大小 | 播放时长 | 原始分辨率 | 视频码率
@@ -208,7 +257,7 @@ fun VideoMetadataCard(video: VideoItem, theme: AppTheme, onSelectAnother: () -> 
         HorizontalDivider(color = theme.border.copy(alpha = 0.2f), thickness = 1.dp)
         Spacer(modifier = Modifier.height(12.dp))
 
-        // 第二行：帧率 | 视频编码 | 色彩位深 | 文件日期
+        // 第二行：帧率 | 视频编码 | 色彩位深 | 拍摄日期
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -216,7 +265,7 @@ fun VideoMetadataCard(video: VideoItem, theme: AppTheme, onSelectAnother: () -> 
             MetadataColumn("帧率", fpsText, theme)
             MetadataColumn("视频编码", video.codec, theme)
             MetadataColumn("色彩位深", bitDepthText, theme)
-            MetadataColumn("文件日期", video.fileDate, theme)
+            MetadataColumn("拍摄日期", video.fileDate, theme)
         }
     }
 }
@@ -459,7 +508,7 @@ fun ActionSection(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "⏳ 等待系统授权删除原始大视频...",
+                    text = "⏳ 等待系统授权原位修改视频...",
                     color = Color(0xFFFBBF24),
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
@@ -566,7 +615,7 @@ fun ActionSection(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Text(
-                    text = "原视频已被瘦身版原位同名覆盖，相册已同步刷新。已为您释放大量手机空间！",
+                    text = "原视频已被瘦身版原位同名覆盖，拍摄时间、地理定位与相册排序均保持不变！",
                     fontSize = 13.sp,
                     color = theme.textPrimary,
                     textAlign = TextAlign.Center,

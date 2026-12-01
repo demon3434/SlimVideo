@@ -25,10 +25,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.util.UnstableApi
 import com.example.slimvideo.data.CompressionPreset
 import com.example.slimvideo.data.AppTheme
@@ -68,55 +71,80 @@ fun SlimVideoMainScreen(viewModel: MainViewModel = androidx.lifecycle.viewmodel.
 
     val scrollState = rememberScrollState()
 
-    // Request permissions launcher (for post notifications on API 33+)
-    var hasNotificationPermission by remember {
-        mutableStateOf(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            } else {
-                true
-            }
-        )
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        hasNotificationPermission = isGranted
-        if (!isGranted) {
-            Toast.makeText(context, "警告：若不授予通知权限，转码时将无法在通知栏显示进度！", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    // Dynamic storage reading permission request based on SDK version
+    // Dynamic storage reading permission based on SDK version
     val storagePermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_VIDEO
     } else {
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
-    var hasStoragePermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, storagePermission) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-
-    val storagePermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        hasStoragePermission = isGranted
-        if (!isGranted) {
-            Toast.makeText(context, "提示：未授予媒体读取权限，软件将以安全沙盒模式运行，可能无法完美还原相册原始物理路径。", Toast.LENGTH_LONG).show()
+    fun checkNotificationGranted(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
         }
     }
 
-    // Trigger permission checks at launch
+    fun checkStorageGranted(): Boolean {
+        return ContextCompat.checkSelfPermission(context, storagePermission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    var hasNotificationPermission by remember { mutableStateOf(checkNotificationGranted()) }
+    var hasStoragePermission by remember { mutableStateOf(checkStorageGranted()) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = checkNotificationGranted()
+                hasStoragePermission = checkStorageGranted()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Batch startup permission launcher to avoid Android single-flight request collisions
+    val startupPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            results.containsKey(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            val notifGranted = results[Manifest.permission.POST_NOTIFICATIONS] == true
+            hasNotificationPermission = notifGranted
+            if (!notifGranted) {
+                Toast.makeText(context, "警告：若不授予通知权限，转码时将无法在通知栏显示进度！", Toast.LENGTH_LONG).show()
+            }
+        }
+        if (results.containsKey(storagePermission)) {
+            val storageGranted = results[storagePermission] == true
+            hasStoragePermission = storageGranted
+            if (!storageGranted) {
+                Toast.makeText(
+                    context,
+                    "提示：未授予全部视频读取权限，软件将以安全沙盒模式运行，可能无法定位原视频进行原位覆盖。",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    // Trigger missing permissions together in one batch at launch
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
-            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val missingPermissions = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !checkNotificationGranted()) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (!checkStorageGranted()) {
+                add(storagePermission)
+            }
         }
-        if (!hasStoragePermission) {
-            storagePermissionLauncher.launch(storagePermission)
+        if (missingPermissions.isNotEmpty()) {
+            startupPermissionsLauncher.launch(missingPermissions.toTypedArray())
         }
     }
 
@@ -135,22 +163,39 @@ fun SlimVideoMainScreen(viewModel: MainViewModel = androidx.lifecycle.viewmodel.
         }
     }
 
-    // Launcher for original video delete request callback
-    val deleteRequestLauncher = rememberLauncherForActivityResult(
+    // Pre-import media permission fallback launcher
+    val importStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        hasStoragePermission = isGranted
+        if (!isGranted) {
+            Toast.makeText(
+                context,
+                "提示：未授予全部视频读取权限，软件将以安全沙盒模式运行，可能无法定位原视频进行原位覆盖。",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        photoPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+        )
+    }
+
+    // Launcher for original video in-place write authorization callback
+    val overwritePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.onDeleteConfirmed(context)
+            viewModel.onOverwritePermissionGranted(context)
         } else {
-            viewModel.onDeleteCancelled()
+            viewModel.onOverwritePermissionCancelled()
         }
     }
 
-    // Handle incoming delete pending intent from view model
+    // Handle incoming overwrite permission pending intent from view model
     LaunchedEffect(state) {
         if (state is CompressionState.AwaitingUserPermission) {
             val sender = (state as CompressionState.AwaitingUserPermission).intentSender
-            deleteRequestLauncher.launch(
+            overwritePermissionLauncher.launch(
                 androidx.activity.result.IntentSenderRequest.Builder(sender).build()
             )
         }
@@ -244,9 +289,14 @@ fun SlimVideoMainScreen(viewModel: MainViewModel = androidx.lifecycle.viewmodel.
                         if (video == null) {
                             ImportBox(
                                 onClick = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                    )
+                                    if (checkStorageGranted()) {
+                                        hasStoragePermission = true
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                        )
+                                    } else {
+                                        importStoragePermissionLauncher.launch(storagePermission)
+                                    }
                                 },
                                 isAnalyzing = state is CompressionState.Analyzing,
                                 theme = theme
@@ -336,7 +386,7 @@ fun SlimVideoMainScreen(viewModel: MainViewModel = androidx.lifecycle.viewmodel.
                         Text(
                             text = String.format(
                                 Locale.getDefault(),
-                                "转码已成功完成！\n\n原片大小: %.1f MB\n压缩后大小: %.1f MB\n已节省空间: %.0f%%\n\n确认要进行原位覆盖替换以释放手机空间吗？此操作不可逆。",
+                                "转码已成功完成！\n\n原片大小: %.1f MB\n压缩后大小: %.1f MB\n已节省空间: %.0f%%\n\n确认要进行原位覆盖替换以释放手机空间吗？原视频的拍摄时间、地理定位与相册排序将完整保留。此操作不可逆。",
                                 originalSizeMb,
                                 compressedSizeMb,
                                 savingsPercent

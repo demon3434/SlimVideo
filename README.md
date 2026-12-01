@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Android-green.svg)]()
 [![Kotlin](https://img.shields.io/badge/Kotlin-1.9.23-purple.svg)]()
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-orange.svg)]()
-[![Version](https://img.shields.io/badge/Version-1.2.1-brightgreen.svg)]()
+[![Version](https://img.shields.io/badge/Version-1.3.1-brightgreen.svg)]()
 
 **《胶卷瘦身 / SlimVideo》** 是一款专注于 Android 智能手机本地离线运行的**无感视频智能瘦身工具**。
 
